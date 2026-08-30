@@ -50,18 +50,30 @@ function setSessionCookie(res, quizId, token) {
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 app.post('/create-quiz', (req, res) => {
-  const { title, question } = req.body;
+  const { title, question, time } = req.body;
   if (!title || !question) return res.status(400).json({ error: 'Missing title or question fields' });
   let questions;
   try { questions = typeof question === 'string' ? JSON.parse(question) : question; }
   catch (e) { return res.status(400).json({ error: 'Invalid questions JSON' }); }
+
+  // `time` is in minutes. 0 / missing / empty / invalid = no exam timer — the
+  // quiz behaves exactly as before (live marking, no blind mode).
+  let timeMinutes = 0;
+  if (time !== undefined && time !== null && time !== '') {
+    const t = Number(time);
+    if (!Number.isNaN(t) && t > 0) timeMinutes = t;
+  }
+
   const id    = uuidv4();
   const store = cleanup(loadStore());
-  store[id] = { title, questions, createdAt: Date.now(), expiresAt: Date.now() + TTL_MS, claimed: false };
+  store[id] = {
+    title, questions, timeMinutes, examEndsAt: null,
+    createdAt: Date.now(), expiresAt: Date.now() + TTL_MS, claimed: false
+  };
   saveStore(store);
   const host     = req.headers['x-forwarded-host'] || req.headers.host;
   const protocol = req.headers['x-forwarded-proto'] || 'http';
-  res.json({ link: `${protocol}://${host}/quiz/${id}`, id, expiresIn: '6 hours' });
+  res.json({ link: `${protocol}://${host}/quiz/${id}`, id, expiresIn: '6 hours', timeMinutes });
 });
 
 app.get('/quiz/:id', (req, res) => {
@@ -73,6 +85,8 @@ app.get('/quiz/:id', (req, res) => {
   if (!quiz.claimed) {
     const token = uuidv4();
     store[req.params.id].claimed = true; store[req.params.id].sessionToken = token;
+    // Exam clock starts the moment the student actually opens the quiz
+    store[req.params.id].examEndsAt = quiz.timeMinutes > 0 ? Date.now() + quiz.timeMinutes * 60000 : null;
     saveStore(store); setSessionCookie(res, req.params.id, token);
     return res.send(quizPage(req.params.id, store[req.params.id]));
   }
@@ -146,6 +160,7 @@ function quizPage(id, quiz) {
   const questionsJson = JSON.stringify(quiz.questions);
   const titleJson     = JSON.stringify(quiz.title);
   const tokenJson     = JSON.stringify(quiz.sessionToken);
+  const examEndsAtJs  = quiz.examEndsAt ? String(quiz.examEndsAt) : 'null';
   const FAVICON = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23090b18'/><circle cx='16' cy='16' r='10' fill='none' stroke='%233b82f6' stroke-width='2'/><polyline points='11,16 14.5,20 21,12' fill='none' stroke='%2322c55e' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/></svg>`;
 
   return `<!DOCTYPE html>
@@ -182,6 +197,12 @@ function quizPage(id, quiz) {
     .header{display:flex;align-items:center;justify-content:space-between;
       margin-bottom:28px;padding-bottom:16px;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:10px;}
     .title{font-family:var(--mono);font-size:.75rem;color:var(--accent);letter-spacing:.12em;text-transform:uppercase;}
+    .header-right{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
+    .exam-timer{display:none;align-items:center;gap:6px;font-family:var(--mono);font-size:.78rem;color:var(--accent2);
+      background:var(--surface2);border:1px solid var(--border);padding:6px 12px;border-radius:20px;white-space:nowrap;}
+    .exam-timer.show{display:flex;}
+    .exam-timer.low{color:var(--wrong);border-color:var(--wrong);animation:pulseTimer 1s infinite;}
+    @keyframes pulseTimer{0%,100%{opacity:1;}50%{opacity:.5;}}
     .review-badge{display:none;font-family:var(--mono);font-size:.68rem;color:var(--bookmark);
       letter-spacing:.1em;background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.3);
       padding:4px 10px;border-radius:20px;}
@@ -205,10 +226,12 @@ function quizPage(id, quiz) {
     .option.disabled{cursor:default;pointer-events:none;}
     .option.correct{border-color:var(--correct);background:rgba(34,197,94,.08);color:var(--correct);}
     .option.wrong{border-color:var(--wrong);background:rgba(239,68,68,.08);color:var(--wrong);}
+    .option.selected{border-color:var(--accent);background:rgba(59,130,246,.08);color:var(--text);}
     .opt-letter{font-family:var(--mono);font-size:.72rem;font-weight:600;width:26px;height:26px;border-radius:6px;
       background:var(--border);color:var(--muted);display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:all .18s;}
     .option.correct .opt-letter{background:var(--correct);color:#fff;}
     .option.wrong .opt-letter{background:var(--wrong);color:#fff;}
+    .option.selected .opt-letter{background:var(--accent);color:#fff;}
 
     .feedback{margin-top:16px;padding:14px 18px;border-radius:10px;font-size:.88rem;line-height:1.6;display:none;}
     .feedback.show{display:block;animation:fadeIn .25s ease;}
@@ -261,6 +284,7 @@ function quizPage(id, quiz) {
     .qnav-chip.qn-current{border-color:var(--accent);color:var(--accent);background:rgba(59,130,246,.12);}
     .qnav-chip.qn-correct{border-color:var(--correct);background:rgba(34,197,94,.1);color:var(--correct);}
     .qnav-chip.qn-wrong{border-color:var(--wrong);background:rgba(239,68,68,.1);color:var(--wrong);}
+    .qnav-chip.qn-answered{border-color:var(--accent);background:rgba(59,130,246,.08);color:var(--accent2);}
 
     .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:100;
       display:none;align-items:center;justify-content:center;padding:20px;}
@@ -317,7 +341,10 @@ function quizPage(id, quiz) {
 <div class="container">
   <div class="header">
     <div class="title" id="quizTitle"></div>
-    <div class="review-badge" id="reviewBadge">📖 REVIEW MODE</div>
+    <div class="header-right">
+      <div class="exam-timer" id="examTimer"><span>⏱</span><span id="timerText">00:00</span></div>
+      <div class="review-badge" id="reviewBadge">📖 REVIEW MODE</div>
+    </div>
   </div>
 
   <div class="progress-wrap">
@@ -385,10 +412,16 @@ function quizPage(id, quiz) {
 </div>
 
 <script>
-const QUIZ_ID    = ${JSON.stringify(id)};
-const TITLE      = ${titleJson};
-const QUESTIONS  = ${questionsJson};
-const SESS_TOKEN = ${tokenJson};
+const QUIZ_ID      = ${JSON.stringify(id)};
+const TITLE        = ${titleJson};
+const QUESTIONS    = ${questionsJson};
+const SESS_TOKEN   = ${tokenJson};
+const EXAM_ENDS_AT = ${examEndsAtJs};
+// EXAM_MODE (a time limit was set) makes the live quiz "blind": clicking an
+// option just records the selection — no correct/wrong reveal, no feedback
+// text. Only Change Answer stays active. Everything reveals once submitted,
+// via the existing Review flow below.
+const EXAM_MODE = !!EXAM_ENDS_AT;
 
 localStorage.setItem('qt_' + QUIZ_ID, SESS_TOKEN);
 
@@ -398,6 +431,7 @@ let answered  = false;
 let results   = [];      // { number, correct, selectedLetter, skipped? }
 let submitted = false;   // becomes true once user has submitted
 let reviewing = false;   // true while browsing answers post-submit
+let examTimerInterval = null;
 const LETTERS = ['a','b','c','d','e'];
 
 // ── Persistence ───────────────────────────────────────────────────────────────
@@ -420,11 +454,42 @@ function getOptions(q) {
   return LETTERS.map(l => ({ letter: l.toUpperCase(), text: q['option_' + l] })).filter(o => o.text?.trim());
 }
 
+function formatHMS(ms) {
+  if (ms < 0) ms = 0;
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = n => (n < 10 ? '0' + n : '' + n);
+  return h > 0 ? (h + ':' + pad(m) + ':' + pad(s)) : (pad(m) + ':' + pad(s));
+}
+
+function startExamTimer() {
+  if (!EXAM_ENDS_AT) return;
+  const wrap = document.getElementById('examTimer');
+  const textEl = document.getElementById('timerText');
+  wrap.classList.add('show');
+  function tick() {
+    const remain = EXAM_ENDS_AT - Date.now();
+    textEl.textContent = formatHMS(remain);
+    wrap.classList.toggle('low', remain > 0 && remain <= 60000);
+    if (remain <= 0) {
+      clearInterval(examTimerInterval);
+      examTimerInterval = null;
+      textEl.textContent = '00:00';
+      if (!submitted) doSubmit();
+    }
+  }
+  tick();
+  examTimerInterval = setInterval(tick, 1000);
+}
+
 // ── Render (handles both active quiz-taking and locked review mode) ──────────
 function render() {
   const q = QUESTIONS[current], total = QUESTIONS.length, isLast = current === total - 1;
   const prevResult = results.find(r => r.number === q.number);
   const locked = submitted; // once submitted, every question is permanently locked
+  const blind  = EXAM_MODE && !locked; // timed quiz still in progress: no reveal yet
 
   document.getElementById('quizTitle').textContent = TITLE;
   document.getElementById('qNum').textContent       = 'QUESTION ' + q.number;
@@ -448,8 +513,12 @@ function render() {
     const showLocked = locked || !!prevResult;
     if (showLocked) {
       btn.classList.add('disabled');
-      if (o.letter === q.answer_letter) btn.classList.add('correct');
-      else if (prevResult && o.letter === prevResult.selectedLetter && !prevResult.correct) btn.classList.add('wrong');
+      if (blind) {
+        if (prevResult && o.letter === prevResult.selectedLetter) btn.classList.add('selected');
+      } else {
+        if (o.letter === q.answer_letter) btn.classList.add('correct');
+        else if (prevResult && o.letter === prevResult.selectedLetter && !prevResult.correct) btn.classList.add('wrong');
+      }
     } else {
       btn.onclick = () => selectOption(o.letter, btn);
     }
@@ -472,10 +541,15 @@ function render() {
     }
   } else if (prevResult) {
     answered = true; nextBtn.classList.remove('skip-mode');
-    fb.className = 'feedback show ' + (prevResult.correct ? 'correct-fb' : 'wrong-fb');
-    fb.textContent = prevResult.correct
-      ? '✓ Correct!' + (q.explanation ? ' ' + q.explanation : '')
-      : '✗ The correct answer is ' + q.answer_letter + ': ' + q.answer_text + (q.explanation ? ' — ' + q.explanation : '');
+    if (blind) {
+      fb.className = 'feedback';
+      fb.textContent = '';
+    } else {
+      fb.className = 'feedback show ' + (prevResult.correct ? 'correct-fb' : 'wrong-fb');
+      fb.textContent = prevResult.correct
+        ? '✓ Correct!' + (q.explanation ? ' ' + q.explanation : '')
+        : '✗ The correct answer is ' + q.answer_letter + ': ' + q.answer_text + (q.explanation ? ' — ' + q.explanation : '');
+    }
     document.getElementById('changeAnswerWrap').className = 'change-answer-wrap show';
   } else {
     answered = false; nextBtn.classList.add('skip-mode');
@@ -492,16 +566,23 @@ function selectOption(letter, btn) {
   if (answered) return;
   answered = true;
   const q = QUESTIONS[current], isLast = current === QUESTIONS.length - 1, correct = letter === q.answer_letter;
+  const blind = EXAM_MODE && !submitted;
   document.querySelectorAll('.option').forEach(b => {
     b.classList.add('disabled');
-    if (b.querySelector('.opt-letter').textContent === q.answer_letter) b.classList.add('correct');
+    if (!blind && b.querySelector('.opt-letter').textContent === q.answer_letter) b.classList.add('correct');
   });
-  if (!correct) btn.classList.add('wrong');
   const fb = document.getElementById('feedback');
-  fb.className = 'feedback show ' + (correct ? 'correct-fb' : 'wrong-fb');
-  fb.textContent = correct
-    ? '✓ Correct!' + (q.explanation ? ' ' + q.explanation : '')
-    : '✗ The correct answer is ' + q.answer_letter + ': ' + q.answer_text + (q.explanation ? ' — ' + q.explanation : '');
+  if (blind) {
+    btn.classList.add('selected');
+    fb.className = 'feedback';
+    fb.textContent = '';
+  } else {
+    if (!correct) btn.classList.add('wrong');
+    fb.className = 'feedback show ' + (correct ? 'correct-fb' : 'wrong-fb');
+    fb.textContent = correct
+      ? '✓ Correct!' + (q.explanation ? ' ' + q.explanation : '')
+      : '✗ The correct answer is ' + q.answer_letter + ': ' + q.answer_text + (q.explanation ? ' — ' + q.explanation : '');
+  }
   results = results.filter(r => r.number !== q.number);
   results.push({ number: q.number, correct, selectedLetter: letter });
   document.getElementById('changeAnswerWrap').className = 'change-answer-wrap show';
@@ -560,6 +641,9 @@ function doSubmit() {
       results.push({ number: q.number, correct: false, selectedLetter: null, skipped: true });
   });
   submitted = true;
+  if (examTimerInterval) { clearInterval(examTimerInterval); examTimerInterval = null; }
+  const et = document.getElementById('examTimer');
+  if (et) et.classList.remove('show');
   saveState();
   showResultsSummary();
 }
@@ -624,12 +708,14 @@ function toggleQNav() {
 }
 function renderQNav() {
   const grid = document.getElementById('qnavGrid'); if (!grid) return;
+  const blind = EXAM_MODE && !submitted;
   grid.innerHTML = QUESTIONS.map((q, i) => {
     const r = results.find(r => r.number === q.number && !r.skipped);
     let cls = 'qnav-chip';
-    if (i === current)          cls += ' qn-current';
-    else if (r && r.correct)    cls += ' qn-correct';
-    else if (r && !r.correct)   cls += ' qn-wrong';
+    if (i === current)           cls += ' qn-current';
+    else if (r && blind)         cls += ' qn-answered';
+    else if (r && r.correct)     cls += ' qn-correct';
+    else if (r && !r.correct)    cls += ' qn-wrong';
     return '<button class="' + cls + '" onclick="goToQuestion(' + i + ')" title="Q' + q.number + '">' + q.number + '</button>';
   }).join('');
 }
@@ -671,6 +757,7 @@ if (submitted) {
   showResultsSummary();
 } else {
   render();
+  if (EXAM_MODE) startExamTimer();
 }
 </script>
 </body>
